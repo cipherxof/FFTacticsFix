@@ -1,5 +1,7 @@
 ﻿#include <shlwapi.h>
 #include <unordered_map>
+#include <vector>
+#include <cstdlib>
 #include <filesystem>
 #include "Memory.h"
 #include "MinHook.h"
@@ -19,6 +21,34 @@ const float BASE_ASPECT = 16.0f / 9.0f;
 const float ASPECT_EPSILON = 0.001f;
 const float BASE_WORLD_WIDTH = 374.0f;
 const float BASE_WORLD_HEIGHT = 240.0f;
+
+// The screen-space limits of the game's polygon culling: polygons completely outside them are dropped.
+enum ClipLimit
+{
+    CLIP_RIGHT,
+    CLIP_LEFT,
+    CLIP_TOP,
+    CLIP_BOTTOM,
+    CLIP_LIMIT_COUNT
+};
+
+// Factor applied to the top and bottom culling limits (250 and -10 in the game), so polygons are not
+// dropped in the extra rows shown by displays taller than 16:9. 10 is the value 0.1.1 introduced for
+// Steam Deck support: it is not tuned, it only has to put both limits well outside any visible area.
+const float CLIP_VERTICAL_EXPAND = 10.0f;
+
+// The culling code reads all its limits within one short block (at most 0xE1 bytes apart in the current
+// build, so this leaves room for other builds). A read of the top or bottom limit belongs to it when reads
+// of every limit are this close.
+const ptrdiff_t CLIP_READ_CLUSTER_WINDOW = 0x200;
+
+// A ModRM byte with mod=00 and rm=101 (any reg field) selects a RIP-relative operand in x64 code.
+const uint8_t MODRM_RIP_RELATIVE_MASK = 0xC7;
+const uint8_t MODRM_RIP_RELATIVE = 0x05;
+
+// How far from the game module's base to look for free memory. A RIP-relative operand reaches
+// +-2GB (0x80000000) from the instruction, so this leaves room for the size of the module itself.
+const uintptr_t NEAR_ALLOC_SEARCH_LIMIT = 0x70000000;
 
 int* FBO_W = 0;
 int* FBO_H = 0;
@@ -301,6 +331,137 @@ void PatchResolution()
     spdlog::debug("clipScaleOffset: {:#x}", clipScaleOffset);
 }
 
+// Allocates a page within +-2GB of the game module, so a RIP-relative operand can point into it.
+static void* AllocNearModule(size_t size)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const uintptr_t granularity = si.dwAllocationGranularity;
+    const uintptr_t base = (uintptr_t)GameModule;
+
+    for (uintptr_t offset = granularity; offset < NEAR_ALLOC_SEARCH_LIMIT; offset += granularity)
+    {
+        for (uintptr_t candidate : { base - offset, base + offset })
+        {
+            void* p = VirtualAlloc((LPVOID)(candidate & ~(granularity - 1)), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (p)
+                return p;
+        }
+    }
+    return nullptr;
+}
+
+// Repoints the culling code's reads of the top and bottom screen limits to private copies
+// (expanded by CLIP_VERTICAL_EXPAND), leaving the game's shared constants untouched.
+//
+// The culling routine tests every limit in one short block, and the game has several copies of
+// that block, so a read belongs to it when the reads of the other limits sit right next to it.
+// Other code that happens to share the 250.0 or -10.0 constant (the world map scroll check,
+// for example) reads them on their own and is left alone.
+static void ExpandSharedClipPlanes(uintptr_t right, uintptr_t left, uintptr_t top, uintptr_t bottom)
+{
+    auto dosHeader = (PIMAGE_DOS_HEADER)GameModule;
+    auto ntHeaders = (PIMAGE_NT_HEADERS)((uint8_t*)GameModule + dosHeader->e_lfanew);
+    auto section = IMAGE_FIRST_SECTION(ntHeaders);
+
+    uint8_t* text = nullptr;
+    size_t textSize = 0;
+    for (int i = 0; i < ntHeaders->FileHeader.NumberOfSections; ++i, ++section)
+    {
+        if (memcmp(section->Name, ".text", sizeof(".text")) == 0)
+        {
+            text = (uint8_t*)GameModule + section->VirtualAddress;
+            textSize = section->Misc.VirtualSize;
+            break;
+        }
+    }
+    if (!text)
+    {
+        spdlog::error("Clip planes: .text section not found, top/bottom limits left unchanged");
+        return;
+    }
+
+    // A RIP-relative memory operand: its ModRM byte, then a 32-bit displacement measured from the
+    // end of the instruction. SSE loads and compares of a constant end with that displacement,
+    // so the target is the address right after the displacement, plus the displacement.
+    struct Ref { uint8_t* disp; int limit; };
+    uintptr_t limits[CLIP_LIMIT_COUNT];
+    limits[CLIP_RIGHT] = right;
+    limits[CLIP_LEFT] = left;
+    limits[CLIP_TOP] = top;
+    limits[CLIP_BOTTOM] = bottom;
+
+    std::vector<Ref> refs;
+    for (size_t i = sizeof(uint8_t); i + sizeof(int32_t) <= textSize; ++i)
+    {
+        if ((text[i - sizeof(uint8_t)] & MODRM_RIP_RELATIVE_MASK) != MODRM_RIP_RELATIVE)
+            continue;
+        uintptr_t target = (uintptr_t)(text + i + sizeof(int32_t)) + *(int32_t*)(text + i);
+        for (int k = 0; k < CLIP_LIMIT_COUNT; ++k)
+        {
+            if (target == limits[k])
+                refs.push_back({ text + i, k });
+        }
+    }
+
+    std::vector<Ref> cullRefs;
+    for (const Ref& ref : refs)
+    {
+        if (ref.limit != CLIP_TOP && ref.limit != CLIP_BOTTOM)
+            continue; // only the top and bottom limits are redirected
+        bool seen[CLIP_LIMIT_COUNT] = {};
+        for (const Ref& other : refs)
+        {
+            if (std::abs(other.disp - ref.disp) <= CLIP_READ_CLUSTER_WINDOW)
+                seen[other.limit] = true;
+        }
+        if (seen[CLIP_RIGHT] && seen[CLIP_LEFT] && seen[CLIP_TOP] && seen[CLIP_BOTTOM])
+            cullRefs.push_back(ref);
+    }
+
+    int topCount = 0, bottomCount = 0;
+    for (const Ref& ref : cullRefs)
+        (ref.limit == CLIP_TOP ? topCount : bottomCount)++;
+    if (topCount == 0 || topCount != bottomCount)
+    {
+        spdlog::error("Clip planes: culling code not recognised ({} top, {} bottom reads), top/bottom limits left unchanged", topCount, bottomCount);
+        return;
+    }
+
+    // Indexed by ClipLimit; only the top and bottom slots are used.
+    float* copies = (float*)AllocNearModule(sizeof(float) * CLIP_LIMIT_COUNT);
+    if (!copies)
+    {
+        spdlog::error("Clip planes: no memory near the game module, top/bottom limits left unchanged");
+        return;
+    }
+    copies[CLIP_TOP] = *(float*)top * CLIP_VERTICAL_EXPAND;
+    copies[CLIP_BOTTOM] = *(float*)bottom * CLIP_VERTICAL_EXPAND;
+
+    auto newDisp = [&](const Ref& ref) { return (int64_t)(uintptr_t)&copies[ref.limit] - (int64_t)(uintptr_t)(ref.disp + sizeof(int32_t)); };
+    for (const Ref& ref : cullRefs)
+    {
+        if (newDisp(ref) != (int32_t)newDisp(ref))
+        {
+            VirtualFree(copies, 0, MEM_RELEASE);
+            spdlog::error("Clip planes: private copies out of reach, top/bottom limits left unchanged");
+            return;
+        }
+    }
+
+    for (const Ref& ref : cullRefs)
+    {
+        DWORD oldProtect;
+        VirtualProtect(ref.disp, sizeof(int32_t), PAGE_EXECUTE_READWRITE, &oldProtect);
+        *(int32_t*)ref.disp = (int32_t)newDisp(ref);
+        VirtualProtect(ref.disp, sizeof(int32_t), oldProtect, &oldProtect);
+    }
+    FlushInstructionCache(GetCurrentProcess(), text, textSize);
+
+    spdlog::info("Clip planes: {} culling reads of the top/bottom limits moved to private copies ({}, {})",
+        cullRefs.size(), copies[CLIP_TOP], copies[CLIP_BOTTOM]);
+}
+
 void PatchViewport()
 {
     uintptr_t m_iScreenWOffset = (uintptr_t)Memory::PatternScan(GameModule, "BE 80 07 00 00 89 ?? ?? ?? ?? ??");
@@ -345,11 +506,10 @@ void PatchViewport()
 
         if (topPlaneClipOffset && bottomPlaneClipOffset)
         {
-            VirtualProtect((LPVOID)(topPlaneClipOffset), 4, PAGE_READWRITE, &oldProtect);
-            VirtualProtect((LPVOID)(bottomPlaneClipOffset), 4, PAGE_READWRITE, &oldProtect);
-
-            *(float*)(topPlaneClipOffset) = *(float*)(topPlaneClipOffset) * 10;
-            *(float*)(bottomPlaneClipOffset) = *(float*)(bottomPlaneClipOffset) * 10;
+            // The top and bottom limits are float constants the compiler shares with unrelated code
+            // (250.0 is also the world map's scroll margin), so they are not written in place:
+            // only the culling code is pointed at private, expanded copies.
+            ExpandSharedClipPlanes(rightPlaneClipOffset, leftPlaneClipOffset, topPlaneClipOffset, bottomPlaneClipOffset);
         }
 
         GraphicsManager = (uintptr_t)(graphicsManagerOffset + *(int*)(graphicsManagerOffset + 3) + 7);
